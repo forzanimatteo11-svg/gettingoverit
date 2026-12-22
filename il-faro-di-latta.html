@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Il faro di latta</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#14213d;font-family:Palatino,Georgia,serif;color:#f4ecd6}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}
+#hud{position:fixed;left:16px;top:12px;font-size:17px;text-shadow:0 1px 3px #000;font-variant-numeric:tabular-nums}
+#msg,#intro{position:fixed;left:8%;right:8%;text-align:center;text-shadow:0 1px 4px #000;pointer-events:none;transition:opacity 2s}
+#msg{bottom:28px;font-size:21px;font-style:italic;opacity:0}
+#intro{top:18%;font-size:19px;opacity:.75}
+button{font:inherit;color:#f4ecd6;background:#14213dcc;border:1px solid #f4ecd688;padding:8px 16px;cursor:pointer}
+#gear{position:fixed;right:12px;top:12px}
+#menu{position:fixed;inset:0;background:#14213dcc;display:none;flex-direction:column;gap:14px;align-items:center;justify-content:center;font-size:22px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="intro">Muovi il mouse per controllare il rampino.<br>Fai leva sul terreno per salire.</div>
+<div id="msg"></div>
+<button id="gear" aria-label="Pausa">II</button>
+<div id="menu"><div>In pausa</div><button id="res">Riprendi</button><button id="rst">Ricomincia</button></div>
+<script>
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
+let W,H,S,dpr;
+function resize(){dpr=devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr;S=Math.min(W/760,H/620)}
+addEventListener('resize',resize);resize();
+
+/* ---------- MAPPA: poligoni solidi (y negativa = in alto) ---------- */
+// materiali: [colore, bordo, attrito]
+const MAT={terra:['#4d5a3a','#93a35c',.9],legno:['#8a5a36','#c58d55',1],roccia:['#69707a','#a7adb3',.9],
+ ferro:['#a4472f','#e07a4f',.7],ghiaccio:['#9fd3dc','#effcff',.04],mattone:['#8d4b45','#c9877a',.9],ottone:['#a88732','#ecd27a',.6]};
+const solids=[];
+function poly(m,p){const xs=p.map(v=>v[0]),ys=p.map(v=>v[1]);
+ solids.push({m,p,mu:MAT[m][2],x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)})}
+const box=(m,x,y,w,h)=>poly(m,[[x,y],[x+w,y],[x+w,y+h],[x,y+h]]);
+const disc=(m,x,y,r)=>poly(m,Array.from({length:12},(_,i)=>[x+r*Math.cos(i*Math.PI/6),y+r*Math.sin(i*Math.PI/6)]));
+box('terra',-100,0,1200,260);box('roccia',-100,-3300,100,3300);box('roccia',1000,-3300,100,3300);
+// 1. Il molo
+box('legno',600,-70,80,70);box('legno',720,-170,70,170);box('legno',830,-270,170,24);
+// 2. La scogliera
+poly('roccia',[[640,-370],[760,-392],[782,-350],[662,-328]]);
+poly('roccia',[[440,-472],[560,-460],[538,-412],[452,-420]]);
+poly('roccia',[[608,-588],[702,-612],[722,-562],[642,-540]]);
+poly('roccia',[[850,-700],[1000,-732],[1000,-600],[882,-622]]);
+// 3. Il cantiere: travi, tubi e ghiaccio
+poly('ferro',[[660,-825],[792,-795],[788,-777],[656,-807]]);
+disc('ottone',520,-900,34);box('mattone',330,-1000,100,22);
+poly('ghiaccio',[[455,-1080],[640,-1170],[648,-1150],[463,-1060]]);
+box('ferro',760,-1250,140,18);box('mattone',590,-1360,52,52);box('ferro',380,-1440,110,18);
+// 4. La torre dell'orologio: sotto non c'è nulla fino a terra
+box('mattone',230,-1550,70,20);box('legno',95,-1660,55,18);box('mattone',260,-1772,42,18);
+box('ferro',118,-1890,42,16);disc('ottone',272,-2000,28);disc('ottone',128,-2112,24);
+box('ferro',232,-2230,42,14);box('legno',85,-2350,62,18);
+// 5. Il faro
+poly('mattone',[[300,-2420],[420,-2500],[540,-2420]]);box('legno',620,-2525,52,18);
+box('ghiaccio',735,-2610,92,16);box('roccia',855,-2725,56,18);box('ottone',560,-2840,200,30);
+
+/* ---------- STATO ---------- */
+const R=26,REACH=140,TR=8,G=1400,STEP=1/480;
+let p,v,t,n,mu,off,mouse,time,started,paused,won,peak,roll,lean,camx,camy,scr,rest;
+function reset(){p={x:420,y:-R};v={x:0,y:0};t={x:480,y:-9};n=null;mu=1;off={x:60,y:17};mouse=null;
+ time=0;started=won=false;peak=p.y;roll=lean=scr=rest=0;camx=p.x;camy=p.y;$('intro').style.opacity=.75;$('msg').style.opacity=0}
+reset();
+
+/* ---------- COLLISIONI ---------- */
+// spinge il cerchio fuori dai poligoni e restituisce i contatti con normale esatta
+function collide(o,r){
+ const hits=[];
+ for(const s of solids){
+  if(o.x<s.x0-r-1||o.x>s.x1+r+1||o.y<s.y0-r-1||o.y>s.y1+r+1)continue;
+  let best=1e9,qx,qy,inside=false;
+  for(let i=0,j=s.p.length-1;i<s.p.length;j=i++){
+   const [ax,ay]=s.p[j],[bx,by]=s.p[i],dx=bx-ax,dy=by-ay;
+   const k=Math.max(0,Math.min(1,((o.x-ax)*dx+(o.y-ay)*dy)/(dx*dx+dy*dy)));
+   const x=ax+dx*k,y=ay+dy*k,d=Math.hypot(o.x-x,o.y-y);
+   if(d<best){best=d;qx=x;qy=y}
+   if((ay>o.y)!=(by>o.y)&&o.x<ax+dx*(o.y-ay)/dy)inside=!inside;
+  }
+  if(!inside&&best>r+.6)continue;
+  const sg=inside?-1:1,nx=sg*(o.x-qx)/(best||1),ny=sg*(o.y-qy)/(best||1);
+  if(inside||best<r){o.x=qx+nx*r;o.y=qy+ny*r}
+  hits.push({x:nx,y:ny,mu:s.mu});
+ }
+ return hits;
+}
+
+/* ---------- FISICA ---------- */
+function physics(dt){
+ // bersaglio della punta = corpo + offset del mouse
+ const gx=p.x+off.x,gy=p.y+off.y;
+ if(Math.hypot(t.x-p.x,t.y-p.y)>REACH*1.3){t.x=p.x;t.y=p.y;n=null}
+ let dx=gx-t.x,dy=gy-t.y;
+ // attrito di Coulomb: la punta scivola solo se la trazione supera l'aderenza
+ if(n){const dn=dx*n.x+dy*n.y;
+  if(dn<.2){const tx=dx-n.x*dn,ty=dy-n.y*dn,l=Math.hypot(tx,ty)||1,k=Math.max(0,l-mu*1.7*Math.max(0,-dn))/l;
+   dx=n.x*dn+tx*k;dy=n.y*dn+ty*k}}
+ const len=Math.hypot(dx,dy),cap=Math.min(1,8/(len||1)),steps=Math.max(1,Math.ceil(len*cap/4));
+ const was=n;n=null;
+ for(let i=0;i<steps;i++){
+  t.x+=dx*cap/steps;t.y+=dy*cap/steps;
+  const h=collide(t,TR);
+  if(h.length){n=h[0];mu=h[0].mu;
+   if(!was){const hit=-(dx*n.x+dy*n.y)/dt;if(hit>250)clang(Math.min(1,hit/2500))}
+   break}
+ }
+ // leva: se la punta è appoggiata, la differenza muove il calderone... cioè il robot
+ let ax=0,ay=G;
+ if(n){const cx=t.x-gx,cy=t.y-gy,c=Math.hypot(cx,cy);
+  if(c>.3){let fx=cx*240-v.x*15,fy=cy*240-v.y*15;const f=Math.hypot(fx,fy),m=Math.min(1,6500/(f||1));ax+=fx*m;ay+=fy*m}}
+ v.x+=ax*dt;v.y+=ay*dt;
+ const sp=Math.hypot(v.x,v.y);if(sp>1700){v.x*=1700/sp;v.y*=1700/sp}
+ p.x+=v.x*dt;p.y+=v.y*dt;
+ scr=0;rest=0;
+ for(const h of collide(p,R)){
+  const vn=v.x*h.x+v.y*h.y;rest=1;
+  if(vn<0){
+   const e=vn<-550?.25:0;            // rimbalzo solo sugli urti forti
+   v.x-=(1+e)*vn*h.x;v.y-=(1+e)*vn*h.y;
+   const tx=-h.y,ty=h.x,vt=v.x*tx+v.y*ty,df=Math.sign(vt)*Math.min(Math.abs(vt),-vn*h.mu*.8);
+   v.x-=df*tx;v.y-=df*ty;scr=Math.max(scr,Math.abs(vt));
+   if(vn<-300)clang(Math.min(.7,-vn/2000));
+  }
+ }
+ roll+=v.x*dt/R;
+}
+
+/* ---------- AUDIO (Web Audio) ---------- */
+let ac,noise,scrape,wind,last=0;
+function loop(type,f){const s=ac.createBufferSource(),b=ac.createBiquadFilter(),a=ac.createGain();
+ s.buffer=noise;s.loop=true;b.type=type;b.frequency.value=f;a.gain.value=0;s.connect(b).connect(a).connect(ac.destination);s.start();return a}
+function audio(){
+ if(ac){ac.resume();return}
+ ac=new (window.AudioContext||window.webkitAudioContext)();
+ noise=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);
+ const d=noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+ scrape=loop('bandpass',900);wind=loop('lowpass',450);
+}
+function clang(k){
+ if(!ac||ac.currentTime-last<.09)return;last=ac.currentTime;
+ for(const f of [140,523,1187]){const o=ac.createOscillator(),a=ac.createGain();o.type='triangle';o.frequency.value=f*(.95+Math.random()*.1);
+  a.gain.setValueAtTime(k*(f<200?.35:.1),last);a.gain.exponentialRampToValueAtTime(.001,last+(f<200?.15:.35));
+  o.connect(a).connect(ac.destination);o.start();o.stop(last+.4)}
+}
+
+/* ---------- FRASI E INPUT ---------- */
+const FRASI=['La montagna non ricorda quanto eri arrivato in alto.','Cadere è gratis. È risalire che si paga.',
+ 'La fretta pesa più della latta.','Conosci già la strada. È una piccola consolazione.','Il faro aspetta. Non ha altro da fare.',
+ 'Quello che hai imparato non è caduto con te.','Respira. Il rampino sente quando sei arrabbiato.'];
+let tm;
+function quote(s){$('msg').textContent=s||FRASI[Math.random()*FRASI.length|0];$('msg').style.opacity=1;clearTimeout(tm);tm=setTimeout(()=>$('msg').style.opacity=0,5000)}
+function move(e){audio();mouse={x:e.clientX,y:e.clientY};if(!paused&&!started){started=true;$('intro').style.opacity=0}}
+cv.addEventListener('pointermove',move);cv.addEventListener('pointerdown',move);
+function pause(x){paused=x;$('menu').style.display=x?'flex':'none';$('rst').textContent='Ricomincia';if(ac)x?ac.suspend():ac.resume()}
+addEventListener('keydown',e=>{if(e.key==='Escape')pause(!paused)});
+$('gear').onclick=()=>pause(true);$('res').onclick=()=>pause(false);
+$('rst').onclick=e=>{if(e.target.textContent==='Ricomincia')e.target.textContent='Sicuro? Perdi tutto';else{reset();pause(false)}};
+
+/* ---------- DISEGNO ---------- */
+function path(pts){g.beginPath();pts.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y))}
+function line(pts,w,c){path(pts);g.lineWidth=w;g.strokeStyle=c;g.lineCap=g.lineJoin='round';g.stroke()}
+function dot(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+const mix=(a,b,k)=>'rgb('+a.map((q,i)=>q+(b[i]-q)*k|0)+')';
+function sky(){
+ const h=Math.max(0,Math.min(1,-camy/2800)),a=Math.min(1,h*2),b=Math.max(0,h*2-1);
+ const gr=g.createLinearGradient(0,0,0,H);
+ gr.addColorStop(0,mix([86,160,180].map((q,i)=>q+([74,54,104][i]-q)*a),[5,8,28],b));
+ gr.addColorStop(1,mix([238,214,170].map((q,i)=>q+([232,120,90][i]-q)*a),[34,44,88],b));
+ g.fillStyle=gr;g.fillRect(0,0,W,H);
+ for(let i=0;i<90;i++){g.globalAlpha=b;dot((i*137.5)%W,(i*89.3)%H,i%7?1:1.8,'#fff')}
+ if(b>0){g.globalAlpha=b*.25;for(let k=0;k<3;k++)line(Array.from({length:12},(_,i)=>[i*W/11,H*.2+k*30+Math.sin(i*.9+k+performance.now()/2500)*35]),24,'#5fe0b0')}
+ // parallasse: nuvole lontane e scogli
+ g.globalAlpha=.25*(1-b);
+ for(let i=0;i<14;i++){const x=(i*263)%(W+240)-120,y=((i*197-camy*.15)%(H+200)+H+200)%(H+200)-100;
+  for(let k=0;k<3;k++)dot(x+k*34,y+(k&1)*-14,28,'#fff')}
+ g.globalAlpha=.5;const base=H*.85-camy*S*.12;
+ path([[0,H],...Array.from({length:13},(_,i)=>[i*W/12,base-(i*73%5)*28]),[W,H]]);g.fillStyle='#263b55';g.fill();
+ g.globalAlpha=1;
+}
+function world(){
+ for(const s of solids){
+  path(s.p);g.closePath();g.fillStyle=MAT[s.m][0];g.fill();
+  g.save();g.clip();g.globalAlpha=.3;
+  const brick=s.m==='mattone',y1=Math.min(s.y1,camy+700),y0=Math.max(s.y0,camy-700);
+  for(let y=s.y0+Math.max(0,Math.floor((y0-s.y0)/14))*14+9;y<y1;y+=14){
+   line([[s.x0,y],[s.x1,y+(s.m==='roccia'?5:0)]],2,'#000');
+   if(brick)for(let x=s.x0+(y%28?8:22);x<s.x1;x+=30)line([[x,y],[x,y+14]],2,'#000')}
+  g.restore();path(s.p);g.closePath();g.lineWidth=3;g.strokeStyle=MAT[s.m][1];g.stroke();
+  if(s.m==='ferro')for(let x=s.x0+10;x<s.x1;x+=26)dot(x,(s.y0+s.y1)/2,2.5,'#3a1a14');
+ }
+ line([[935,0],[925,-120]],18,'#6b4529');line([[928,-95],[860,-135]],9,'#6b4529'); // albero secco (scenico)
+ // lanterna del faro
+ g.fillStyle='#e8e0cc';g.fillRect(635,-2950,50,110);g.fillStyle='#b23a2e';g.fillRect(635,-2920,50,25);
+ dot(660,-2965,18,won?'#fff6a8':'#8a7a45');
+ if(won){g.globalAlpha=.25;const a=performance.now()/900;for(const k of [0,Math.PI]){path([[660,-2965],[660+600*Math.cos(a+k-.12),-2965+600*Math.sin(a+k-.12)],[660+600*Math.cos(a+k+.12),-2965+600*Math.sin(a+k+.12)]]);g.fillStyle='#fff3a0';g.fill()}g.globalAlpha=1}
+}
+// cinematica inversa a due segmenti: spalla -> gomito -> mano
+function arm(sx,sy,hx,hy,side){
+ const L=24,dx=hx-sx,dy=hy-sy,d=Math.min(2*L-.1,Math.hypot(dx,dy)||1),a=Math.atan2(dy,dx),b=Math.acos(d/(2*L))*side;
+ line([[sx,sy],[sx+L*Math.cos(a+b),sy+L*Math.sin(a+b)],[hx,hy]],8,'#5b7580');
+ dot(sx+L*Math.cos(a+b),sy+L*Math.sin(a+b),5,'#e9d8a6');dot(hx,hy,6,'#e9d8a6');
+}
+function robot(){
+ let dx=t.x-p.x,dy=t.y-p.y;const d=Math.hypot(dx,dy)||1,ux=dx/d,uy=dy/d;
+ lean+=(ux*.3-lean)*.12;
+ const sx=p.x+Math.sin(lean)*18,sy=p.y-Math.cos(lean)*18;
+ // rampino: asta di legno e due uncini
+ const bx=t.x-ux*155,by=t.y-uy*155;line([[bx,by],[t.x,t.y]],6,'#c58d55');
+ const q=(a,b)=>[t.x+ux*a-uy*b,t.y+uy*a+ux*b];
+ line([q(-14,-17),q(3,-10),q(2,0),q(3,10),q(-14,17)],7,'#2b3440');line([q(-12,0),q(5,0)],10,'#48566a');
+ // corpo sferico che rotola
+ dot(p.x,p.y,R,'#c96f3b');dot(p.x-8,p.y-9,8,'#e8955c');
+ for(let i=0;i<5;i++)dot(p.x+19*Math.cos(roll+i*1.257),p.y+19*Math.sin(roll+i*1.257),3,'#6d341c');
+ line([[p.x-R+2,p.y],[p.x+R-2,p.y]],3,'#8a4525');
+ // testa
+ g.save();g.translate(sx,sy-18);g.rotate(lean);
+ line([[0,-12],[0,-24]],2,'#e9d8a6');dot(0,-25,4,'#ff5d5d');
+ g.fillStyle='#6f929c';g.fillRect(-15,-13,30,24);
+ for(const e of [-6,6]){dot(e+ux*2,-3+uy*2,4.5,'#fff6c2');dot(e+ux*3.5,-3+uy*3.5,2,'#14213d')}
+ g.restore();
+ const px=-uy,py=ux;
+ arm(sx-12,sy,sx+ux*20+px*2,sy+uy*20+py*2,1);arm(sx+12,sy,sx+ux*38,sy+uy*38,-1);
+}
+
+/* ---------- CICLO PRINCIPALE ---------- */
+let prev=performance.now(),acc=0,talk=0;
+function frame(now){
+ const dt=Math.min(.05,(now-prev)/1000);prev=now;
+ if(!paused){
+  if(mouse){let x=(mouse.x-W/2)/S,y=(mouse.y-H*.55)/S;const d=Math.hypot(x,y)||1,k=Math.max(35,Math.min(REACH,d))/d;off={x:x*k,y:y*k}}
+  for(acc+=dt;acc>=STEP;acc-=STEP)physics(STEP);
+  if(started&&!won){time+=dt;talk+=dt}
+  if(rest||n){ // appiglio raggiunto: valuta la caduta appena conclusa
+   if(p.y-peak>750){quote();talk=0;peak=p.y}
+   else if(p.y<peak)peak=p.y;
+  }
+  if(talk>60){quote();talk=0}
+  if(!won&&rest&&p.x>550&&p.x<770&&p.y<-2860){won=true;quote(`Sei in cima. Il faro è acceso. Tempo: ${clock()}`);clearTimeout(tm)}
+  const k=1-Math.exp(-10*dt);camx+=(p.x-camx)*k;camy+=(p.y-camy)*k;
+  if(ac){scrape.gain.value=scr>40?Math.min(.12,scr/3000):0;wind.gain.value=Math.max(0,Math.min(.4,(v.y-600)/1800))}
+ }
+ g.setTransform(dpr,0,0,dpr,0,0);sky();
+ g.translate(W/2,H*.55);g.scale(S,S);g.translate(-camx,-camy);
+ world();robot();
+ g.globalAlpha=.5;dot(p.x+off.x,p.y+off.y,3,'#fff');g.globalAlpha=1;
+ $('hud').textContent=`Tempo ${clock()}   Alt: ${Math.max(0,(-p.y-R)/50).toFixed(1)}m`;
+ requestAnimationFrame(frame);
+}
+function clock(){const s=time|0;return String(s/60|0).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
